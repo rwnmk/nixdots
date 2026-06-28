@@ -1,5 +1,70 @@
 { config, pkgs, lib, ... }:
 
+let
+  # -----------------------------------------------------------------------
+  # bspwm startup script. The NixOS module's configFile option wants a
+  # path to a real file, not an inline attrset (that richer config style
+  # was specific to the home-manager module). pkgs.writeText generates
+  # that file from a string at build time, so it still lives in this one
+  # Nix file rather than becoming a separate dotfile you maintain by hand.
+  # -----------------------------------------------------------------------
+  bspwmrc = pkgs.writeShellScript "bspwmrc" ''
+    bspc monitor -d I II III IV V
+
+    bspc config border_width        2
+    bspc config window_gap          6
+    bspc config split_ratio         0.52
+    bspc config borderless_monocle  true
+    bspc config gapless_monocle     true
+    bspc config focus_follows_pointer true
+    bspc config pointer_follows_focus false
+    bspc config single_monocle      false
+  '';
+
+  sxhkdrc = pkgs.writeText "sxhkdrc" ''
+    super + Return
+        st
+
+    super + d
+        dmenu_run
+
+    super + shift + q
+        bspc node -c
+
+    super + shift + r
+        bspc wm -r
+
+    super + {1-5}
+        bspc desktop -f '^{1-5}'
+
+    super + shift + {1-5}
+        bspc node -d '^{1-5}'
+
+    super + {h,j,k,l}
+        bspc node -f {west,south,north,east}
+
+    super + shift + {h,j,k,l}
+        bspc node -s {west,south,north,east}
+
+    super + f
+        bspc desktop -l next
+
+    super + shift + space
+        bspc node -t floating
+  '';
+
+  # st with the same low-latency-patch approach as before. Tune the
+  # actual values once you've confirmed how the X270 feels — these are
+  # starting points, not validated final numbers.
+  st-low-latency = pkgs.st.overrideAttrs (old: {
+    postPatch = (old.postPatch or "") + ''
+      substituteInPlace config.def.h \
+        --replace 'minlatency = 8' 'minlatency = 2' || true
+      substituteInPlace config.def.h \
+        --replace 'maxlatency = 33' 'maxlatency = 16' || true
+    '';
+  });
+in
 {
   # ---------------------------------------------------------------------
   # Boot
@@ -50,12 +115,35 @@
   # ---------------------------------------------------------------------
 
   # ---------------------------------------------------------------------
+  # X270 hardware tweaks (manual, since we're skipping nixos-hardware
+  # for now). These are the practical bits that module would otherwise
+  # set for you — TrackPoint/trackpad behaviour and basic power tuning.
+  # Revisit if you add nixos-hardware back in later; some of this may
+  # then become redundant with what that module sets.
+  # ---------------------------------------------------------------------
+  hardware.trackpoint = {
+    enable = true;
+    device = "TPPS/2 IBM TrackPoint";
+    sensitivity = 200;
+    speed = 100;
+  };
+  # Known nixpkgs issue: `speed` reliably applies, but `sensitivity` has
+  # been reported to silently revert to the kernel default (200) after
+  # reboot on some setups (nixpkgs#299468). If sensitivity doesn't seem
+  # to change, that's a known bug, not a config mistake on your part.
+
+  # ---------------------------------------------------------------------
   # X11 + bspwm, no compositor (matches your no-compositor / no-tearing
   # latency stance from the desktop build)
   # ---------------------------------------------------------------------
   services.xserver = {
     enable = true;
-    windowManager.bspwm.enable = true;
+
+    windowManager.bspwm = {
+      enable = true;
+      configFile = "${bspwmrc}";
+      sxhkd.configFile = "${sxhkdrc}";
+    };
 
     # Intel iGPU on the X270 (HD Graphics 620) — modesetting driver is
     # the correct/fast choice here, not the proprietary path you needed
@@ -106,18 +194,163 @@
   programs.zsh.enable = true;
 
   # ---------------------------------------------------------------------
-  # System packages (minimal — most user-facing tools live in
-  # home-manager; this is just what the system itself needs)
+  # System packages
   # ---------------------------------------------------------------------
   environment.systemPackages = with pkgs; [
     git
     vim
+    st-low-latency
+    dmenu
+    feh
+
+    # neovim's own LSP/debug tooling — programs.neovim below handles the
+    # editor + plugins; these are the external binaries it shells out to.
+    csharp-ls
+    netcoredbg
+    ripgrep
+    fd
   ];
+
+  environment.variables = {
+    TERMINAL = "st";
+  };
+
+  # ---------------------------------------------------------------------
+  # Neovim — system-level, full C# dev stack (LSP, treesitter, blink.cmp,
+  # dap/netcoredbg). This is the NixOS module equivalent of what was
+  # previously in home-manager's programs.neovim; the option surface is
+  # the same since home-manager's neovim module wraps the same package.
+  # ---------------------------------------------------------------------
+  programs.neovim = {
+    enable = true;
+    defaultEditor = true;
+    viAlias = true;
+    vimAlias = true;
+
+    configure = {
+      customLuaRC = ''
+        -- ===================================================================
+        -- General editor settings
+        -- ===================================================================
+        vim.g.mapleader = " "
+        vim.opt.number = true
+        vim.opt.relativenumber = true
+        vim.opt.expandtab = true
+        vim.opt.shiftwidth = 4
+        vim.opt.tabstop = 4
+        vim.opt.termguicolors = true
+        vim.opt.signcolumn = "yes"
+        vim.opt.updatetime = 200
+        vim.opt.timeoutlen = 300
+
+        -- ===================================================================
+        -- LSP
+        -- ===================================================================
+        local lspconfig = require("lspconfig")
+        lspconfig.csharp_ls.setup({})
+
+        -- ===================================================================
+        -- Completion (blink.cmp)
+        -- ===================================================================
+        require("blink.cmp").setup({
+          keymap = { preset = "default" },
+          appearance = { nerd_font_variant = "mono" },
+          sources = {
+            default = { "lsp", "path", "buffer" },
+          },
+        })
+
+        -- ===================================================================
+        -- Treesitter
+        -- ===================================================================
+        require("nvim-treesitter.configs").setup({
+          highlight = { enable = true },
+          indent = { enable = true },
+        })
+
+        -- ===================================================================
+        -- DAP — C# via netcoredbg
+        -- ===================================================================
+        local dap = require("dap")
+        dap.adapters.coreclr = {
+          type = "executable",
+          command = "${pkgs.netcoredbg}/bin/netcoredbg",
+          args = { "--interpreter=vscode" },
+        }
+        dap.configurations.cs = {
+          {
+            type = "coreclr",
+            name = "launch - netcoredbg",
+            request = "launch",
+            program = function()
+              return vim.fn.input(
+                "Path to dll: ",
+                vim.fn.getcwd() .. "/bin/Debug/",
+                "file"
+              )
+            end,
+          },
+        }
+        require("dapui").setup()
+
+        -- ===================================================================
+        -- Telescope / which-key / gitsigns / lualine
+        -- ===================================================================
+        require("telescope").setup({})
+        require("which-key").setup({})
+        require("gitsigns").setup({})
+        require("lualine").setup({})
+
+        -- ===================================================================
+        -- Keymaps
+        -- ===================================================================
+        local map = vim.keymap.set
+        map("n", "<leader>ff", "<cmd>Telescope find_files<CR>")
+        map("n", "<leader>fg", "<cmd>Telescope live_grep<CR>")
+        map("n", "<leader>fb", "<cmd>Telescope buffers<CR>")
+
+        map("n", "gd", vim.lsp.buf.definition)
+        map("n", "K", vim.lsp.buf.hover)
+        map("n", "<leader>rn", vim.lsp.buf.rename)
+        map("n", "<leader>ca", vim.lsp.buf.code_action)
+
+        map("n", "<leader>db", dap.toggle_breakpoint)
+        map("n", "<leader>dc", dap.continue)
+        map("n", "<leader>do", dap.step_over)
+        map("n", "<leader>di", dap.step_into)
+        map("n", "<leader>du", function() require("dapui").toggle() end)
+      '';
+
+      packages.myVimPackage = with pkgs.vimPlugins; {
+        start = [
+          nvim-lspconfig
+          blink-cmp
+          (nvim-treesitter.withPlugins (p: [
+            p.c_sharp
+            p.nix
+            p.lua
+            p.bash
+            p.json
+            p.markdown
+            p.markdown_inline
+          ]))
+          nvim-dap
+          nvim-dap-ui
+          nvim-nio
+          telescope-nvim
+          plenary-nvim
+          which-key-nvim
+          gitsigns-nvim
+          lualine-nvim
+        ];
+      };
+    };
+  };
 
   # ---------------------------------------------------------------------
   # Nix settings
   # ---------------------------------------------------------------------
-  nix.settings.experimental-features = [ "nix-command" "flakes" ];
+  nix.settings.experimental-features = [ "nix-command" ];
   nixpkgs.config.allowUnfree = true;
 
   system.stateVersion = "25.05";
